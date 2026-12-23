@@ -1,0 +1,119 @@
+--- a/runsc/sandbox/automatic.go
++++ b/runsc/sandbox/automatic.go
+@@ -276,6 +276,10 @@
+ 
+ func assembleImage(out, raw, frozen string, head *boot.CheckpointHead, im *imageManifest, next *boot.CheckpointHead, originalInode uint64) error {
+ 	c := imageCopier{stats: &im.Stats, originalInode: originalInode}
++	defer c.closeLabSources()
++	if err := c.bindLabSources(out, head); err != nil {
++		return err
++	}
+ 	for name, size := range map[string]*int64{"checkpoint.img": &im.StateBytes, "pages_meta.img": &im.MetaBytes} {
+ 		src, err := os.Open(filepath.Join(raw, name))
+ 		if err != nil {
+@@ -384,3 +388,85 @@
+ 	}
+ 	return nil
+ }
++
++// DIAGNOSTIC BUILD ONLY. Paired file descriptors supplied by the experiment's
++// trusted single-writer harness. No storage discovery or alternate lazy reads.
++type labIdentity struct {
++	Dev  uint64
++	Ino  uint64
++	Size int64
++}
++
++type labMember struct {
++	Reader labIdentity
++	Copier labIdentity
++	Role   string
++	FD     int
++}
++
++type labReceipt struct {
++	Initial string
++	Head    string
++	Root    labMember
++	RAM     labMember
++}
++
++func (c *imageCopier) bindLabSources(dir string, h *boot.CheckpointHead) error {
++	if !h.Origin {
++		return nil
++	}
++	var r labReceipt
++	if err := json.Unmarshal([]byte(os.Getenv("RUNSC_LAB_PAIRED_FDS")), &r); err != nil {
++		return err
++	}
++	if r.Initial == "" || r.Head != h.Generation || (r.Initial == r.Head) == h.Frozen || !h.Root || c.originalInode != 0 {
++		return fmt.Errorf("diagnostic: unregistered generation")
++	}
++	var target unix.Stat_t
++	if err := unix.Stat(dir, &target); err != nil {
++		return err
++	}
++	c.labSources = make(map[*os.File]*os.File)
++	bind := func(reader *os.File, member labMember, role string) error {
++		if member.Role != role || member.FD < 3 {
++			return fmt.Errorf("diagnostic: role mismatch")
++		}
++		for _, p := range []struct {
++			fd  int
++			key labIdentity
++		}{{int(reader.Fd()), member.Reader}, {member.FD, member.Copier}} {
++			var st unix.Stat_t
++			if err := unix.Fstat(p.fd, &st); err != nil {
++				return err
++			}
++			flags, err := unix.FcntlInt(uintptr(p.fd), unix.F_GETFL, 0)
++			if err != nil {
++				return err
++			}
++			if st.Mode&unix.S_IFMT != unix.S_IFREG || (flags&unix.O_ACCMODE) != unix.O_RDONLY || flags&unix.O_PATH != 0 || p.key != (labIdentity{uint64(st.Dev), st.Ino, st.Size}) {
++				return fmt.Errorf("diagnostic: %s identity mismatch", role)
++			}
++		}
++		if member.Reader.Size != member.Copier.Size || uint64(target.Dev) != member.Copier.Dev {
++			return fmt.Errorf("diagnostic: wrong publication volume")
++		}
++		dup, err := unix.FcntlInt(uintptr(member.FD), unix.F_DUPFD_CLOEXEC, 0)
++		if err != nil {
++			return err
++		}
++		c.labSources[reader] = os.NewFile(uintptr(dup), role)
++		return nil
++	}
++	if err := bind(h.Files[len(h.Files)-1], r.Root, "filestore-0"); err != nil {
++		return err
++	}
++	if !h.Frozen {
++		return bind(h.Files[0], r.RAM, "pages.img")
++	}
++	return nil
++}
++func (c *imageCopier) closeLabSources() {
++	for _, f := range c.labSources {
++		f.Close()
++	}
++}
+--- a/runsc/sandbox/compose.go
++++ b/runsc/sandbox/compose.go
+@@ -22,6 +22,7 @@
+ type copyStats = boot.CopyStats
+ 
+ type imageCopier struct {
++	labSources    map[*os.File]*os.File
+ 	stats         *copyStats
+ 	buf           []byte
+ 	data          []checkpoint.FilestoreExtent
+@@ -48,6 +49,9 @@
+ // copyAt is called only on distinct regular files with explicit offsets. A
+ // partial range copy can resume using buffered I/O at the first missing byte.
+ func (c *imageCopier) copyAt(dst, src *os.File, out, in, n int64) error {
++	if paired := c.labSources[src]; paired != nil {
++		src = paired
++	}
+ 	if n == 0 {
+ 		return nil
+ 	}
