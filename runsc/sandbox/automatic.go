@@ -367,7 +367,8 @@ func assembleImage(out, raw, frozen string, head *boot.CheckpointHead, im *image
 			return err
 		}
 		defer local.Close()
-		if err := writeImageFile(out, "filestore-0", func(dst *os.File) error { return c.root(dst, local, im.Root, head) }); err != nil {
+		// root syncs the completed file before checking the read-only view.
+		if err := createImageFile(out, "filestore-0", func(dst *os.File) error { return c.root(dst, local, im.Root, head) }); err != nil {
 			return err
 		}
 		paths = append(paths, filepath.Join(out, "filestore-0"), local.Name(), rootSide.Name())

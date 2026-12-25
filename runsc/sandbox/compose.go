@@ -422,10 +422,12 @@ func (c *imageCopier) composeRoot(dst, local *os.File, e *checkpoint.FilestoreSi
 }
 
 func (c *imageCopier) verifyComposedRoot(dst *os.File, e *checkpoint.FilestoreSidecarEntry) error {
+	// The only remaining operation on this immutable file is readback. This
+	// barrier also makes the writes visible through a separate read view.
+	if err := dst.Sync(); err != nil {
+		return err
+	}
 	if c.verifyDirFD != 0 {
-		if err := dst.Sync(); err != nil {
-			return err
-		}
 		name := filepath.Base(filepath.Dir(dst.Name()))
 		dir, err := unix.Openat(c.verifyDirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 		if err != nil {
@@ -460,12 +462,21 @@ func (c *imageCopier) verifyComposedRoot(dst *os.File, e *checkpoint.FilestoreSi
 
 // writeImageFile completes all output writers before directory publication.
 func writeImageFile(dir, name string, write func(*os.File) error) error {
+	return createImageFile(dir, name, func(f *os.File) error {
+		if err := write(f); err != nil {
+			return err
+		}
+		return f.Sync()
+	})
+}
+
+// createImageFile owns exclusive creation and close. populateAndSync must
+// sync the file after its last write, before returning success.
+func createImageFile(dir, name string, populateAndSync func(*os.File) error) error {
 	f, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	if err != nil {
 		return err
 	}
-	if err = write(f); err == nil {
-		err = f.Sync()
-	}
+	err = populateAndSync(f)
 	return errors.Join(err, f.Close())
 }

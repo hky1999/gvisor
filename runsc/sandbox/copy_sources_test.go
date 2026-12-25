@@ -6,6 +6,7 @@ package sandbox
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -136,6 +137,27 @@ func TestCopySources(t *testing.T) {
 	write("manifest.json", "replaced")
 	if err := intent.bind(work, dir, decoded, &boot.CheckpointHead{}); err == nil {
 		t.Fatal("replayed from a replaced manifest")
+	}
+}
+
+func TestRootSyncBeforeVerification(t *testing.T) {
+	// A pipe cannot be synced. Both modes must stop at the barrier before
+	// attempting to fingerprint the file or opening the alternate view.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	for _, fd := range []int{0, int(r.Fd())} {
+		c := imageCopier{verifyDirFD: fd}
+		delta := &checkpoint.FilestoreDelta{}
+		entry := checkpoint.FilestoreSidecarEntry{Delta: delta}
+		err := c.verifyComposedRoot(w, &entry)
+		var pe *os.PathError
+		if !errors.As(err, &pe) || pe.Op != "sync" || entry.Delta != delta {
+			t.Fatalf("verifyDirFD=%d: expected sync failure with pending delta, got %v", fd, err)
+		}
 	}
 }
 
