@@ -5,6 +5,7 @@ package sandbox
 
 import (
 	"bytes"
+	"encoding/json"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -55,6 +56,113 @@ func TestComposePages(t *testing.T) {
 	head.Generation = "wrong"
 	if err := c.pages(t.TempDir(), packed, delta, &head, &im, true); err == nil {
 		t.Fatal("accepted wrong generation")
+	}
+}
+
+func TestPageSpan(t *testing.T) {
+	const p = 4096
+	for _, tc := range []struct {
+		name   string
+		runs   []pageRun
+		budget int64
+		count  int
+		span   int64
+		left   int64
+	}{
+		{"constant shift", []pageRun{{p, 0, p}, {3 * p, 2 * p, p}, {5 * p, 4 * p, p}}, 2 * p, 3, 5 * p, 0},
+		{"budget", []pageRun{{0, p, p}, {2 * p, 3 * p, p}, {4 * p, 5 * p, p}}, p, 2, 3 * p, 0},
+		{"insert", []pageRun{{0, 0, p}, {2 * p, p, p}}, p, 1, p, p},
+		{"delete", []pageRun{{0, 0, p}, {p, 2 * p, p}}, p, 1, p, p},
+		{"backward", []pageRun{{0, p, p}, {2 * p, 0, p}}, p, 1, p, p},
+		{"large gap", []pageRun{{0, 0, p}, {18 * p, 18 * p, p}}, 32 * p, 1, p, 32 * p},
+		{"large span", []pageRun{{0, 0, maxCopyRange - p}, {maxCopyRange, maxCopyRange, p}}, p, 1, maxCopyRange - p, p},
+	} {
+		budget := tc.budget
+		span, n := pageSpan(tc.runs, &budget)
+		if n != tc.count || span.Size != tc.span || budget != tc.left || span.Out != tc.runs[0].Out || span.Old != tc.runs[0].Old {
+			t.Errorf("%s: span=%+v count=%d remaining=%d", tc.name, span, n, budget)
+		}
+	}
+}
+
+func TestComposePagesAcrossGaps(t *testing.T) {
+	const p = 4096
+	rng := rand.New(rand.NewSource(42))
+	old, packed := make([]byte, 12*p), make([]byte, 6*p)
+	rng.Read(old)
+	rng.Read(packed)
+	// First five runs share a nonzero translation. The last run changes
+	// translation and the last packed page belongs to a private file.
+	d := pageDelta{Generation: "next", Parent: "prev", Main: 11 * p}
+	for i := int64(0); i < 10; i += 2 {
+		d.Runs = append(d.Runs, pageRun{i * p, (i + 1) * p, p})
+	}
+	d.Runs = append(d.Runs, pageRun{10 * p, 0, p})
+	var want []byte
+	var cursor, offset int64
+	for _, r := range d.Runs {
+		size := r.Out - cursor
+		want = append(want, packed[offset:offset+size]...)
+		want = append(want, old[r.Old:r.Old+r.Size]...)
+		cursor, offset = r.Out+r.Size, offset+size
+	}
+	want = append(want, packed[offset:]...)
+	data, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delta := testImageFile(t, data)
+	original := testImageFile(t, nil)
+	parent := testImageFile(t, old)
+	head := boot.CheckpointHead{Generation: d.Parent, MainBytes: int64(len(old)), Files: []*os.File{original}}
+	c := imageCopier{stats: &copyStats{}, sources: map[*os.File]*os.File{original: parent}}
+	out := t.TempDir()
+	im := imageManifest{Generation: d.Generation}
+	if err := c.pages(out, testImageFile(t, packed), delta, &head, &im, false); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(out, "pages.img"))
+	if err != nil || !bytes.Equal(got, want) || c.stats.Inherited != 6*p || c.stats.Captured != 6*p || im.PagesBytes != 12*p {
+		t.Fatalf("wrong page composition: %v, %+v", err, c.stats)
+	}
+	// A truncated source must not yield a successful publication.
+	if err := parent.Truncate(2 * p); err != nil {
+		t.Fatal(err)
+	}
+	c.stats = &copyStats{}
+	if err := c.pages(t.TempDir(), testImageFile(t, packed), delta, &head, &im, true); err == nil {
+		t.Fatal("accepted truncated parent")
+	}
+}
+
+func TestBufferedRunsSkipOverwrittenBytes(t *testing.T) {
+	const p = 4096
+	runs := []pageRun{{p, 0, p}, {4 * p, 3 * p, p}}
+	src := testImageFile(t, bytes.Repeat([]byte{1}, 4*p))
+	for _, prefix := range []int64{p, p + 100, 3 * p, 4*p + 100} {
+		c := imageCopier{stats: &copyStats{}}
+		dst := testImageFile(t, make([]byte, 5*p))
+		if err := c.bufferedRuns(dst, src, runs, prefix); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(dst.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var n int64
+		for i, b := range got {
+			var want byte
+			if int64(i) >= prefix && (i < 2*p || i >= 4*p) {
+				want = 1
+				n++
+			}
+			if b != want {
+				t.Fatalf("prefix %d: byte %d = %d, want %d", prefix, i, b, want)
+			}
+		}
+		if c.stats.Buffered != n {
+			t.Errorf("buffered %d bytes, want %d", c.stats.Buffered, n)
+		}
 	}
 }
 

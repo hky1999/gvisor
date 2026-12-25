@@ -47,26 +47,30 @@ func unavailable(err error) bool {
 	return errors.Is(err, unix.EXDEV) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOTTY) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EINVAL)
 }
 
-// copyAt is called only on distinct regular files with explicit offsets. A
-// partial range copy can resume using buffered I/O at the first missing byte.
-func (c *imageCopier) copyAt(dst, src *os.File, out, in, n int64) error {
+func (c *imageCopier) copySource(src *os.File) *os.File {
 	if alias := c.sources[src]; alias != nil {
-		src = alias
+		return alias
 	}
-	if n == 0 {
-		return nil
-	}
+	return src
+}
+
+const maxCopyRange = 1 << 30
+
+// tryRange copies a prefix without buffered I/O. The caller decides which
+// bytes of the remainder actually need to be read.
+func (c *imageCopier) tryRange(dst, src *os.File, out, in, n int64) (int64, error) {
 	if in < 0 || out < 0 || n < 0 || in > math.MaxInt64-n || out > math.MaxInt64-n {
-		return fmt.Errorf("invalid checkpoint range")
+		return 0, fmt.Errorf("invalid checkpoint range")
 	}
+	start := out
 	for n > 0 {
 		read, write := in, out
-		k, err := unix.CopyFileRange(int(src.Fd()), &read, int(dst.Fd()), &write, int(min(n, 1<<30)), 0)
+		k, err := unix.CopyFileRange(int(src.Fd()), &read, int(dst.Fd()), &write, int(min(n, maxCopyRange)), 0)
 		if err == unix.EINTR {
 			continue
 		}
 		if err != nil && !unavailable(err) {
-			return err
+			return out - start, err
 		}
 		if k <= 0 {
 			break
@@ -76,6 +80,20 @@ func (c *imageCopier) copyAt(dst, src *os.File, out, in, n int64) error {
 		out += int64(k)
 		c.stats.RangeCopied += int64(k)
 	}
+	return out - start, nil
+}
+
+// copyAt is called only on distinct regular files with explicit offsets.
+func (c *imageCopier) copyAt(dst, src *os.File, out, in, n int64) error {
+	src = c.copySource(src)
+	done, err := c.tryRange(dst, src, out, in, n)
+	if err != nil || done == n {
+		return err
+	}
+	return c.bufferedAt(dst, src, out+done, in+done, n-done)
+}
+
+func (c *imageCopier) bufferedAt(dst, src *os.File, out, in, n int64) error {
 	// Size fallback buffers for bulk transfers only when needed.
 	if n > 0 && int64(len(c.buf)) < min(n, 4<<20) {
 		c.buf = make([]byte, max(256<<10, min(n, 4<<20)))
@@ -98,14 +116,71 @@ func (c *imageCopier) copyAt(dst, src *os.File, out, in, n int64) error {
 }
 
 type pageDelta struct {
-	Generation string `json:"generation"`
-	Parent     string `json:"parent"`
-	Main       int64  `json:"main_logical_bytes"`
-	Runs       []struct {
-		Out  int64 `json:"out_logical_off"`
-		Old  int64 `json:"parent_pages_off"`
-		Size int64 `json:"length"`
-	} `json:"inherited"`
+	Generation string    `json:"generation"`
+	Parent     string    `json:"parent"`
+	Main       int64     `json:"main_logical_bytes"`
+	Runs       []pageRun `json:"inherited"`
+}
+
+type pageRun struct {
+	Out  int64 `json:"out_logical_off"`
+	Old  int64 `json:"parent_pages_off"`
+	Size int64 `json:"length"`
+}
+
+// pageSpan consumes a prefix of validated runs. A gap may be copied only
+// when the next inherited byte has the same source-to-output translation.
+// Both ends are then bounded by the last validated run. Keep the original
+// runs intact: only those describe the offsets in the packed capture.
+func pageSpan(runs []pageRun, budget *int64) (pageRun, int) {
+	span := runs[0]
+	for i, next := range runs[1:] {
+		gap := next.Out - (span.Out + span.Size)
+		if gap < 0 || gap > 64<<10 || gap > *budget || next.Old-(span.Old+span.Size) != gap {
+			return span, i + 1
+		}
+		size := next.Out + next.Size - span.Out
+		if size > maxCopyRange {
+			return span, i + 1
+		}
+		span.Size = size
+		*budget -= gap
+	}
+	return span, len(runs)
+}
+
+func (c *imageCopier) inheritPages(dst, parent *os.File, runs []pageRun) error {
+	parent = c.copySource(parent)
+	budget := int64(1 << 20) // Bound redundant copying across the whole image.
+	for len(runs) != 0 {
+		span, count := pageSpan(runs, &budget)
+		done, err := c.tryRange(dst, parent, span.Out, span.Old, span.Size)
+		if err != nil {
+			return err
+		}
+		if done < span.Size {
+			// A short copy can stop inside a gap. Never fetch overwritten
+			// bytes through the buffered fallback.
+			if err := c.bufferedRuns(dst, parent, runs[:count], span.Out+done); err != nil {
+				return err
+			}
+			budget = 0
+		}
+		runs = runs[count:]
+	}
+	return nil
+}
+
+func (c *imageCopier) bufferedRuns(dst, parent *os.File, runs []pageRun, copiedTo int64) error {
+	for _, r := range runs {
+		skip := max(int64(0), copiedTo-r.Out)
+		if skip < r.Size {
+			if err := c.bufferedAt(dst, parent, r.Out+skip, r.Old+skip, r.Size-skip); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (c *imageCopier) pages(out string, packed, side *os.File, head *boot.CheckpointHead, im *imageManifest, disposable bool) error {
@@ -150,8 +225,8 @@ func (c *imageCopier) pages(out string, packed, side *os.File, head *boot.Checkp
 			return err
 		}
 		// Inherit first, before writing any new pages to the target.
-		for _, r := range d.Runs {
-			if err := c.copyAt(dst, head.Files[0], r.Out, r.Old, r.Size); err != nil {
+		if len(d.Runs) != 0 {
+			if err := c.inheritPages(dst, head.Files[0], d.Runs); err != nil {
 				return err
 			}
 		}
