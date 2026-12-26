@@ -208,7 +208,7 @@ func (s *Sandbox) automaticCheckpoint(conf *config.Config, cid, path string, opt
 			return fmt.Errorf("verify stopping checkpoint at %s: %w", work, err)
 		}
 	} else {
-		if err := opts.openOnlinePages(conf.CheckpointPageDir, head.Generation); err != nil {
+		if err := opts.openOnlinePages(s.CheckpointPageDir, head.Generation); err != nil {
 			return err
 		}
 		if opts.onlinePages != nil {
