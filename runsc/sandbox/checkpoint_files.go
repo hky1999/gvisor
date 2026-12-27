@@ -284,7 +284,7 @@ func CheckLocalCapture(imagePath string, paths []string) error {
 }
 
 func checkLocalCaptureAt(dirFD int, dir string, bundles []fscheckpoint.Bundle) error {
-	// A sparse delta is never a complete flat pages file. In particular,
+	// A packed delta is never a complete flat pages file. In particular,
 	// reject --image-path pointing directly at the nested runsc directory.
 	return checkReservedNamesAt(dirFD, dir, bundles, "memory-delta.json", "pages.base", automaticDir)
 }

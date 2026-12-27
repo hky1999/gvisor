@@ -13,18 +13,29 @@ import (
 const MaxBaseRuns = 1024
 
 // RAMBase maps ranges of a logical pages stream to one immutable base file.
-// All other ranges keep their logical offsets in the sparse pages.img.
+// All other bytes are packed in order into pages.img.
 type RAMBase struct {
 	Size int64     `json:"size"`
 	Runs []BaseRun `json:"runs"`
 }
 
 // BaseRun maps [Out, Out+Length) to [Off, Off+Length) in the base.
-// Omitting zero pages or freeing pages can change Out relative to Off.
+// Delta is the byte count in pages.img before this run. Omitting zero
+// pages or freeing pages can change Out relative to Off.
 type BaseRun struct {
 	Out    int64 `json:"out"`
 	Off    int64 `json:"off"`
 	Length int64 `json:"length"`
+	Delta  int64 `json:"delta"`
+}
+
+// Bytes returns the amount omitted from pages.img for a validated index.
+func (b *RAMBase) Bytes() int64 {
+	if b == nil || len(b.Runs) == 0 {
+		return 0
+	}
+	last := b.Runs[len(b.Runs)-1]
+	return last.Out + last.Length - last.Delta
 }
 
 // Validate checks both coordinate spaces. The private MemoryFile tail must
@@ -36,13 +47,14 @@ func (b *RAMBase) Validate(mainBytes int64) error {
 	if mainBytes <= 0 || b.Size <= 0 || (mainBytes|b.Size)%4096 != 0 || len(b.Runs) == 0 || len(b.Runs) > MaxBaseRuns {
 		return fmt.Errorf("invalid RAM base size or run count")
 	}
-	var out, off int64
+	var out, off, covered int64
 	for i, r := range b.Runs {
-		if r.Out < out || r.Off < off || r.Length <= 0 || (r.Out|r.Off|r.Length)%4096 != 0 ||
+		if r.Out < out || r.Off < off || r.Length <= 0 || r.Delta != r.Out-covered || (r.Out|r.Off|r.Length)%4096 != 0 ||
 			r.Length > mainBytes-r.Out || r.Length > b.Size-r.Off {
 			return fmt.Errorf("invalid RAM base range %d", i)
 		}
 		out, off = r.Out+r.Length, r.Off+r.Length
+		covered += r.Length
 	}
 	return nil
 }
@@ -59,10 +71,10 @@ func (b *RAMBase) Resolve(off int64) (base bool, physical int64, length int64) {
 		if i < len(b.Runs) {
 			r := b.Runs[i]
 			if off < r.Out {
-				return false, off, r.Out - off
+				return false, r.Delta - (r.Out - off), r.Out - off
 			}
 			return true, r.Off + (off - r.Out), r.Length - (off - r.Out)
 		}
 	}
-	return false, off, math.MaxInt64 - off
+	return false, off - b.Bytes(), math.MaxInt64 - off
 }

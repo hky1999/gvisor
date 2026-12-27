@@ -95,13 +95,12 @@ func testDemandOnlyPassthrough(t *testing.T, layered bool) {
 	mfB.EnableDirtyTracking()
 	mfB.SetRestoreGeneration("parent")
 	// Keep parentPagesPath as the oracle for the logical stream. For a
-	// layered restore, put pages 4..23 at a different offset in the base
-	// and ensure reading the delta at those offsets gives incorrect data.
+	// layered restore, omit pages 4..23 from the packed delta entirely.
 	path := parentPagesPath
 	if layered {
 		path = filepath.Join(dir, "pages.img")
 		data := bytes.Join(origPages, nil)
-		clear(data[4*hostarch.PageSize : 24*hostarch.PageSize])
+		data = append(data[:4*hostarch.PageSize], data[24*hostarch.PageSize:]...)
 		if err := os.WriteFile(path, data, 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -122,8 +121,8 @@ func testDemandOnlyPassthrough(t *testing.T, layered bool) {
 		}
 		if err := ar.SetRAMBase(int32(fd), &checkpoint.RAMBase{
 			Size: 20 * hostarch.PageSize,
-			Runs: []checkpoint.BaseRun{{Out: 4 * hostarch.PageSize, Length: 20 * hostarch.PageSize}},
-		}); err != nil {
+			Runs: []checkpoint.BaseRun{{Out: 4 * hostarch.PageSize, Length: 20 * hostarch.PageSize, Delta: 4 * hostarch.PageSize}},
+		}, totalBytes); err != nil {
 			unix.Close(fd)
 			t.Fatal(err)
 		}

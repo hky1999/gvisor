@@ -906,7 +906,7 @@ func getRestoreReadersForLocalCheckpointFiles(o *RestoreOpts, conf *config.Confi
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		if err := reader.SetRAMBase(int32(base.FD()), o.ramBase); err != nil {
+		if err := reader.SetRAMBase(int32(base.FD()), o.ramBase, o.mainBytes); err != nil {
 			base.Close()
 			return nil, nil, nil, err
 		}

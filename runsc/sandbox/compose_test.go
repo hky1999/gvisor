@@ -80,7 +80,7 @@ func TestCumulativeRAMBase(t *testing.T) {
 		if err := c.pages(dir, testImageFile(t, packed), testImageFile(t, []byte(delta)), h, &im, true); err != nil {
 			t.Fatal(err)
 		}
-		if (im.RAMBase != nil) != layered || (im.Version == 2) != layered {
+		if (im.RAMBase != nil) != layered || (im.Version == 3) != layered {
 			t.Fatalf("wrong layout: %+v", im)
 		}
 		next := &boot.CheckpointHead{Generation: generation, MainBytes: im.MainBytes, RAMBase: im.RAMBase}
@@ -105,15 +105,19 @@ func TestCumulativeRAMBase(t *testing.T) {
 			if !os.SameFile(old, cur) {
 				t.Fatal("base inode changed")
 			}
+			var result []byte
+			var pos int64
 			for _, r := range im.RAMBase.Runs {
-				b := data[r.Out : r.Out+r.Length]
-				if !bytes.Equal(b, make([]byte, len(b))) {
-					t.Fatal("base bytes copied to delta")
-				}
+				gap := r.Out - int64(len(result))
+				result = append(result, data[pos:pos+gap]...)
+				pos += gap
+				b := make([]byte, r.Length)
 				if _, err := base.ReadAt(b, r.Off); err != nil {
 					t.Fatal(err)
 				}
+				result = append(result, b...)
 			}
+			data = append(result, data[pos:]...)
 		}
 		if err := next.Validate(); err != nil {
 			t.Fatal(err)
@@ -122,6 +126,13 @@ func TestCumulativeRAMBase(t *testing.T) {
 			t.Fatal("incorrect cumulative RAM stream")
 		}
 		return next
+	}
+	unchanged := save(&g0, "same", `{"generation":"same","parent":"g0","main_logical_bytes":16384,"inherited":[{"out_logical_off":0,"parent_pages_off":0,"length":16384}]}`, nil, pages(1, 2, 3, 4), true)
+	if st, err := unchanged.Files[0].Stat(); err != nil || st.Size() != 0 {
+		t.Fatalf("expected an empty delta, got %v, %v", st, err)
+	}
+	if err := os.Remove(unchanged.BaseFile().Name()); err != nil {
+		t.Fatal(err)
 	}
 	g1 := save(&g0, "g1", `{"generation":"g1","parent":"g0","main_logical_bytes":16384,"inherited":[{"out_logical_off":0,"parent_pages_off":0,"length":4096},{"out_logical_off":8192,"parent_pages_off":8192,"length":8192}]}`, pages(5, 98), pages(1, 5, 3, 4, 98), true)
 	if err := os.Remove(original.Name()); err != nil {
@@ -149,7 +160,7 @@ func TestCumulativeRAMBase(t *testing.T) {
 	broken := *intent
 	broken.RAMBase = nil
 	if err := broken.bind(work, "", sourceSpec{}, &boot.CheckpointHead{}); err == nil {
-		t.Fatal("replayed sparse parent without base index")
+		t.Fatal("replayed packed parent without base index")
 	}
 	var retry boot.CheckpointHead
 	defer retry.Close()
@@ -159,7 +170,7 @@ func TestCumulativeRAMBase(t *testing.T) {
 	d3 := `{"generation":"g3","parent":"g2","main_logical_bytes":12288,"inherited":[{"out_logical_off":0,"parent_pages_off":0,"length":12288}]}`
 	g3 := save(&retry, "g3", d3, pages(96), pages(5, 3, 6, 96), true)
 	// Without any linkable name, use the very same inherited ranges
-	// to materialize a flat image. The delta's holes must not leak.
+	// to materialize a flat image from the base and packed delta.
 	for _, f := range []*os.File{g3.BaseFile(), retry.BaseFile()} {
 		if err := os.Remove(f.Name()); err != nil {
 			t.Fatal(err)
@@ -751,7 +762,7 @@ func TestStoppedReplayVerifiesImageBeforeCleanup(t *testing.T) {
 
 func TestStoppedReplayChecksRAMBaseBeforeCleanup(t *testing.T) {
 	im := imageManifest{
-		Version: 2, Generation: "new", MainBytes: 4096, PagesBytes: 4096, StateBytes: 1, MetaBytes: 1,
+		Version: 3, Generation: "new", MainBytes: 4096, PagesBytes: 4096, StateBytes: 1, MetaBytes: 1,
 		RAMBase: &checkpoint.RAMBase{Size: 4096, Runs: []checkpoint.BaseRun{{Length: 4096}}},
 	}
 	image := func() string {

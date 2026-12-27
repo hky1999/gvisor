@@ -34,10 +34,12 @@ The Sentry retains open references to the immutable restore origin and committed
 
 The first capture is flat. When possible, a later incremental save creates
 an immutable hard link named `pages.base` inside the new image directory.
-Its version 2 manifest maps logical main-memory ranges into that file.
-All other bytes, including the entire private MemoryFile tail, come from
-the sparse `pages.img` at their logical offsets. An unchanged previous
-delta range is copied into the new delta. A fault never follows a chain
+Its version 3 manifest maps logical main-memory ranges into that file.
+All other bytes, including the entire private MemoryFile tail, are stored
+in order in a compact `pages.img`. Each base run records how many delta
+bytes precede it. An unchanged previous delta range is copied into the new
+delta. Finish any pending saves with their original binaries and regenerate
+experimental version 2 images before upgrading. A fault never follows a chain
 of manifests. Both files and the manifest must travel with the image.
 
 Saving again can reuse the same base inode even after an older directory

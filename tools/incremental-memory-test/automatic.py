@@ -74,7 +74,10 @@ def run(args, tmp, other):
         stats = info["stats"]
         print(f"{dest.name}: {stats}", flush=True)
         assert not (dest / "runsc/memory-delta.json").exists()
-        assert stats["ram_captured"] + stats["ram_inherited"] == info["pages_bytes"]
+        runs = info.get("ram_base", {}).get("runs", [])
+        base_bytes = sum(r["length"] for r in runs)
+        assert (dest / "runsc/pages.img").stat().st_size == info["pages_bytes"]
+        assert stats["ram_captured"] + stats["ram_inherited"] == info["pages_bytes"] + base_bytes
         if not first:
             assert stats["ram_inherited"] >= 8 * 1024**2
         assert bool(info.get("root")) == (not args.memory_only)

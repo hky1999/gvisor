@@ -92,7 +92,7 @@ func (h *CheckpointHead) Validate() error {
 			return err
 		}
 		if flags&unix.O_ACCMODE != unix.O_RDONLY || flags&unix.O_PATH != 0 || st.Mode&unix.S_IFMT != unix.S_IFREG ||
-			(i == 0 && st.Size < h.MainBytes) {
+			(i == 0 && st.Size < h.MainBytes-h.RAMBase.Bytes()) {
 			return fmt.Errorf("invalid read-only checkpoint descriptor %d", i)
 		}
 		if i == 0 {
@@ -305,10 +305,10 @@ func (o *RestoreOpts) unpackImage() error {
 	}
 	wantVersion := 1
 	if im.RAMBase != nil {
-		wantVersion = 2
+		wantVersion = 3
 	}
 	if dec.Decode(new(any)) != io.EOF || im.Version != wantVersion || (im.RAMBase != nil) != o.HaveRAMBase || im.Generation == "" || im.MainBytes < 0 ||
-		im.MainBytes%4096 != 0 || im.PagesBytes < im.MainBytes || im.PagesBytes%4096 != 0 || im.StateBytes <= 0 || im.MetaBytes <= 0 {
+		im.MainBytes%4096 != 0 || im.PagesBytes%4096 != 0 || im.StateBytes <= 0 || im.MetaBytes <= 0 {
 		return fmt.Errorf("invalid checkpoint manifest")
 	}
 	sizes := []int64{im.StateBytes, im.MetaBytes, im.PagesBytes}
@@ -323,6 +323,9 @@ func (o *RestoreOpts) unpackImage() error {
 			return err
 		}
 		sizes = append(sizes, im.RAMBase.Size)
+	}
+	if im.PagesBytes < im.MainBytes-im.RAMBase.Bytes() {
+		return fmt.Errorf("checkpoint pages too short")
 	}
 	if len(o.Files) != 1+len(sizes) {
 		return fmt.Errorf("checkpoint root descriptor mismatch")

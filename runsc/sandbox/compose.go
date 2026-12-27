@@ -170,7 +170,7 @@ func (c *imageCopier) linkBase(out string, d *pageDelta, head *boot.CheckpointHe
 				return errFlattenRAM
 			}
 		}
-		b.Runs = append(b.Runs, checkpoint.BaseRun{Out: out, Off: off, Length: length})
+		b.Runs = append(b.Runs, checkpoint.BaseRun{Out: out, Off: off, Length: length, Delta: out - b.Bytes()})
 		return nil
 	})
 	if err == errFlattenRAM || len(b.Runs) == 0 {
@@ -233,34 +233,38 @@ func (c *imageCopier) pages(out string, packed, side *os.File, head *boot.Checkp
 		return err
 	}
 	if im.RAMBase != nil {
-		im.Version = 2
+		im.Version = 3
+		im.PagesBytes -= im.RAMBase.Bytes()
 	}
 	return writeImageFile(out, "pages.img", func(dst *os.File) error {
 		if err := dst.Truncate(im.PagesBytes); err != nil {
 			return err
 		}
-		// Keep the logical offsets, leaving holes for the indexed base.
-		// Surviving ranges from the old delta are copied into this one.
-		if err := d.inherited(head, func(base bool, out, off, n int64) error {
+		// Emit a dense stream. Skip linked bytes entirely, even between
+		// consecutive pieces of the capture. Only surviving old delta
+		// bytes interrupt a sequential copy from packed.
+		var in, out, skipped int64
+		if err := d.inherited(head, func(base bool, logical, off, n int64) error {
 			src := head.Files[0]
 			if base {
 				if im.RAMBase != nil {
+					skipped += n
 					return nil
 				}
 				src = head.BaseFile()
 			}
-			return c.copyAt(dst, src, out, off, n)
+			gap := logical - skipped - out
+			if err := c.copyAt(dst, packed, out, in, gap); err != nil {
+				return err
+			}
+			in += gap
+			out += gap + n
+			return c.copyAt(dst, src, out-n, off, n)
 		}); err != nil {
 			return err
 		}
-		var in, out int64
-		for _, r := range d.Runs {
-			n := r.Out - out
-			if err := c.copyAt(dst, packed, out, in, n); err != nil {
-				return err
-			}
-			in += n
-			out = r.Out + r.Size
+		if im.PagesBytes-out != st.Size()-in {
+			return fmt.Errorf("checkpoint RAM stream length mismatch")
 		}
 		// The trailing private MemoryFiles are packed after the main stream.
 		return c.copyAt(dst, packed, out, in, st.Size()-in)

@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -97,10 +98,9 @@ func readOnlyPages(fd int32) (unix.Stat_t, error) {
 	return st, nil
 }
 
-// SetRAMBase attaches the immutable base of a sparse pages file before use.
-// The caller checks base against the main stream length (excluding private
-// files). On success the reader owns fd and the index must remain immutable.
-func (r *FDReader) SetRAMBase(fd int32, base *checkpoint.RAMBase) error {
+// SetRAMBase attaches an immutable base to a packed delta before use.
+// On success the reader owns fd and the index must remain immutable.
+func (r *FDReader) SetRAMBase(fd int32, base *checkpoint.RAMBase, mainBytes int64) error {
 	if base == nil || r.base != nil {
 		return fmt.Errorf("missing or duplicate RAM base")
 	}
@@ -115,8 +115,11 @@ func (r *FDReader) SetRAMBase(fd int32, base *checkpoint.RAMBase) error {
 	if st.Size != base.Size || (st.Dev == delta.Dev && st.Ino == delta.Ino) {
 		return fmt.Errorf("invalid RAM base file")
 	}
-	if err := base.Validate(delta.Size); err != nil {
+	if err := base.Validate(mainBytes); err != nil {
 		return err
+	}
+	if delta.Size < mainBytes-base.Bytes() || delta.Size > math.MaxInt64-base.Bytes() {
+		return fmt.Errorf("invalid packed RAM delta size")
 	}
 	r.baseFD, r.base = fd, base
 	return nil
@@ -130,7 +133,7 @@ func (r *FDReader) EnableParentMapping() error {
 	if err != nil {
 		return err
 	}
-	r.parentSize = uint64(st.Size)
+	r.parentSize = uint64(st.Size) + uint64(r.base.Bytes())
 	return nil
 }
 

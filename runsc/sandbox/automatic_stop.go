@@ -28,7 +28,7 @@ type stopIntent struct {
 	OriginInode uint64
 	Data        []checkpoint.FilestoreExtent
 	ParentLink  *sourceID
-	RAMBase     *checkpoint.RAMBase
+	RAMBase     *checkpoint.RAMBase `json:"packed_base,omitempty"`
 	BaseLink    *sourceID
 	OriginLink  *sourceID
 }
@@ -50,7 +50,7 @@ func prepareStop(work string, head *boot.CheckpointHead, gen string, sources []s
 	if sources == nil && head.Generation != "" {
 		var err error
 		intent.ParentLink, err = stageStopInput(work, "parent", head.Files[0], func(dst *os.File) error {
-			return c.copyAt(dst, head.Files[0], 0, 0, head.MainBytes)
+			return c.copyAt(dst, head.Files[0], 0, 0, head.MainBytes-head.RAMBase.Bytes())
 		})
 		if err != nil {
 			return err
@@ -191,11 +191,12 @@ func (intent *stopIntent) bind(work, path string, provider sourceSpec, head *boo
 		return fmt.Errorf("stopping base without a parent")
 	}
 	head.RAMBase = intent.RAMBase
+	mainStored := intent.MainBytes - intent.RAMBase.Bytes()
 	if intent.Sources != nil {
 		n := 0
 		if intent.Parent != "" {
 			n++
-			if len(intent.Sources) == 0 || intent.Sources[0].Role != "pages.img" || intent.Sources[0].Generation != intent.Parent || intent.Sources[0].Reader.Size < intent.MainBytes {
+			if len(intent.Sources) == 0 || intent.Sources[0].Role != "pages.img" || intent.Sources[0].Generation != intent.Parent || intent.Sources[0].Reader.Size < mainStored {
 				return fmt.Errorf("invalid stopping memory receipt")
 			}
 		}
@@ -229,7 +230,7 @@ func (intent *stopIntent) bind(work, path string, provider sourceSpec, head *boo
 		return nil
 	}
 	if intent.RAMBase == nil {
-		// A partial or mixed workspace must not turn the sparse delta
+		// A partial or mixed workspace must not turn the packed delta
 		// into a flat stream.
 		if err := rejectMarkerAt(unix.AT_FDCWD, filepath.Join(work, "pages.base")); err != nil {
 			return err
@@ -247,7 +248,7 @@ func (intent *stopIntent) bind(work, path string, provider sourceSpec, head *boo
 		}
 		// A linked pages.img can include trailing private MemoryFiles.
 		// Only the main stream is eligible for inheritance.
-		if st.Size() < head.MainBytes || (intent.ParentLink == nil && st.Size() != head.MainBytes) {
+		if st.Size() < mainStored || (intent.ParentLink == nil && st.Size() != mainStored) {
 			return fmt.Errorf("stopping parent size changed")
 		}
 	}

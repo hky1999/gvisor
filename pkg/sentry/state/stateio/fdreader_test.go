@@ -37,14 +37,14 @@ func TestFDReaderRAMBase(t *testing.T) {
 		}
 		return data
 	}
-	delta := openPageFile(t, filepath.Join(dir, "pages.img"), makePages("a-c-e"))
+	delta := openPageFile(t, filepath.Join(dir, "pages.img"), makePages("ace"))
 	parent := openPageFile(t, filepath.Join(dir, "pages.base"), makePages("b---d"))
 	r := NewFDReader(delta, 6*p, 4, 2)
 	defer r.Close()
 	if err := r.SetRAMBase(parent, &checkpoint.RAMBase{
 		Size: 5 * p,
-		Runs: []checkpoint.BaseRun{{Out: p, Off: 0, Length: p}, {Out: 3 * p, Off: 4 * p, Length: p}},
-	}); err != nil {
+		Runs: []checkpoint.BaseRun{{Out: p, Off: 0, Length: p, Delta: p}, {Out: 3 * p, Off: 4 * p, Length: p, Delta: 2 * p}},
+	}, 4*p); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, ok := r.ParentMapping(p, p); ok {
@@ -56,7 +56,7 @@ func TestFDReaderRAMBase(t *testing.T) {
 	if fd, off, ok := r.ParentMapping(3*p, p); !ok || fd != int(parent) || off != 4*p {
 		t.Fatalf("base mapping = %d:%d, ok=%v", fd, off, ok)
 	}
-	if fd, off, ok := r.ParentMapping(2*p, p); !ok || fd != int(delta) || off != 2*p {
+	if fd, off, ok := r.ParentMapping(2*p, p); !ok || fd != int(delta) || off != p {
 		t.Fatalf("private mapping = %d:%d, ok=%v", fd, off, ok)
 	}
 	for _, off := range []uint64{0, p, 4 * p} {
@@ -103,13 +103,17 @@ func TestFDReaderRejectInvalidRAMBase(t *testing.T) {
 	r := NewFDReader(fd, 4096, 1, 1)
 	defer r.Close()
 	base := &checkpoint.RAMBase{Size: 4096, Runs: []checkpoint.BaseRun{{Length: 4096}}}
-	if err := r.SetRAMBase(fd, base); err == nil {
+	if err := r.SetRAMBase(fd, base, 4096); err == nil {
 		t.Fatal("accepted the delta as its own base")
 	}
 	parent := openPageFile(t, filepath.Join(dir, "base"), make([]byte, 8192))
 	defer unix.Close(int(parent))
-	if err := r.SetRAMBase(parent, base); err == nil {
+	if err := r.SetRAMBase(parent, base, 4096); err == nil {
 		t.Fatal("accepted the wrong base size")
+	}
+	base.Size = 8192
+	if err := r.SetRAMBase(parent, base, 3*4096); err == nil {
+		t.Fatal("accepted a truncated delta")
 	}
 	var st unix.Stat_t
 	if err := unix.Fstat(int(parent), &st); err != nil {
