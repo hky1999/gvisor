@@ -234,14 +234,7 @@ func (s *Sandbox) automaticCheckpoint(conf *config.Config, cid, path string, opt
 	}
 	if opts.Resume && s.CheckpointPins != "" {
 		pin := filepath.Join(s.CheckpointPins, "head-"+im.Generation)
-		files := next.Files[:1]
-		if next.Root {
-			files = next.Files[:2]
-		}
-		if next.RAMBase != nil {
-			files = append(files[:len(files):len(files)], next.BaseFile())
-		}
-		if err := retainFiles(pin, files); err != nil {
+		if err := retainPublished(pin, &next); err != nil {
 			return err
 		}
 		defer func() {
@@ -462,10 +455,20 @@ func linkInput(src *os.File, dst string) (*sourceID, error) {
 	return &sourceID{uint64(st.Dev), st.Ino, st.Size}, nil
 }
 
+// retainPublished pins the files opened from the new image by assembleImage.
+// Skip the two local frozen files. Preserve the actual slots in next even on
+// partial failure: a copy fallback replaces an FD and closes its predecessor.
+func retainPublished(pin string, next *boot.CheckpointHead) error {
+	if next.Frozen {
+		return retainFiles(pin, next.Files[:2], next.Files[4:])
+	}
+	return retainFiles(pin, next.Files)
+}
+
 // retainFiles keeps private names for lazy pages and the complete root. A
 // provider that invalidates open descriptors on unlink requires names even
 // after a successful restore. Retain the same inodes where possible.
-func retainFiles(pin string, files []*os.File) (retErr error) {
+func retainFiles(pin string, groups ...[]*os.File) (retErr error) {
 	if err := os.Mkdir(pin, 0700); err != nil {
 		return err
 	}
@@ -475,6 +478,15 @@ func retainFiles(pin string, files []*os.File) (retErr error) {
 		}
 	}()
 	c := imageCopier{stats: &copyStats{}}
+	for _, files := range groups {
+		if err := c.pinFiles(pin, files); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *imageCopier) pinFiles(pin string, files []*os.File) error {
 	for i, src := range files {
 		name := filepath.Base(src.Name())
 		dst := filepath.Join(pin, name)

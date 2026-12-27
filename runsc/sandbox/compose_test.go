@@ -338,6 +338,32 @@ func TestAutomaticPrivateNames(t *testing.T) {
 	}
 }
 
+func TestRetainPublishedReplacesDescriptors(t *testing.T) {
+	// Unlink the originals to force the same fallback as a cross-device pin.
+	next := boot.CheckpointHead{Root: true, Frozen: true, RAMBase: &checkpoint.RAMBase{}}
+	defer next.Close()
+	for i := 0; i < 5; i++ {
+		f := testImageFile(t, []byte{byte(i)})
+		if err := os.Remove(f.Name()); err != nil {
+			t.Fatal(err)
+		}
+		next.Files = append(next.Files, f)
+	}
+	pin := filepath.Join(t.TempDir(), "pin")
+	if err := retainPublished(pin, &next); err != nil {
+		t.Fatal(err)
+	}
+	for i, f := range next.Files {
+		var b [1]byte
+		if _, err := f.ReadAt(b[:], 0); err != nil || b[0] != byte(i) {
+			t.Fatalf("slot %d lost its contents: %v, %v", i, b, err)
+		}
+		if pinned := filepath.Dir(f.Name()) == pin; pinned != (i != 2 && i != 3) {
+			t.Errorf("slot %d: pinned=%t", i, pinned)
+		}
+	}
+}
+
 func TestStandaloneStopInputs(t *testing.T) {
 	for _, unlinked := range []bool{false, true} {
 		work := t.TempDir()
