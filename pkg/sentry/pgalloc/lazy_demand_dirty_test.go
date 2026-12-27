@@ -28,12 +28,21 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
 
 func TestDemandOnlyLoadsOnlyFaultedPagesAndZeroCopyPassthroughOnSave(t *testing.T) {
+	testDemandOnlyPassthrough(t, false)
+}
+
+func TestDemandOnlyRAMBasePassthrough(t *testing.T) {
+	testDemandOnlyPassthrough(t, true)
+}
+
+func testDemandOnlyPassthrough(t *testing.T, layered bool) {
 	dir := t.TempDir()
 	const numPages = 32
 	const totalBytes = numPages * hostarch.PageSize
@@ -85,11 +94,40 @@ func TestDemandOnlyLoadsOnlyFaultedPagesAndZeroCopyPassthroughOnSave(t *testing.
 	mfB := newTestMemoryFile(t, filepath.Join(dir, "mfB"), false)
 	mfB.EnableDirtyTracking()
 	mfB.SetRestoreGeneration("parent")
-	readFD, err := unix.Open(parentPagesPath, unix.O_RDONLY, 0)
+	// Keep parentPagesPath as the oracle for the logical stream. For a
+	// layered restore, put pages 4..23 at a different offset in the base
+	// and ensure reading the delta at those offsets gives incorrect data.
+	path := parentPagesPath
+	if layered {
+		path = filepath.Join(dir, "pages.img")
+		data := bytes.Join(origPages, nil)
+		clear(data[4*hostarch.PageSize : 24*hostarch.PageSize])
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readFD, err := unix.Open(path, unix.O_RDONLY, 0)
 	if err != nil {
 		t.Fatalf("open parent_pages.img RO: %v", err)
 	}
 	ar := stateio.NewPagesFileFDReaderDefault(int32(readFD))
+	if layered {
+		p := filepath.Join(dir, "pages.base")
+		if err := os.WriteFile(p, bytes.Join(origPages[4:24], nil), 0600); err != nil {
+			t.Fatal(err)
+		}
+		fd, err := unix.Open(p, unix.O_RDONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ar.SetRAMBase(int32(fd), &checkpoint.RAMBase{
+			Size: 20 * hostarch.PageSize,
+			Runs: []checkpoint.BaseRun{{Out: 4 * hostarch.PageSize, Length: 20 * hostarch.PageSize}},
+		}); err != nil {
+			unix.Close(fd)
+			t.Fatal(err)
+		}
+	}
 	if err := ar.EnableParentMapping(); err != nil {
 		t.Fatal(err)
 	}
@@ -103,8 +141,8 @@ func TestDemandOnlyLoadsOnlyFaultedPagesAndZeroCopyPassthroughOnSave(t *testing.
 	}
 	apfl.MemoryFilesDone()
 
-	// A second restore uses the same immutable file but a different local
-	// MemoryFile. Neither mapping should force an async read.
+	// A second restore uses the flat image and a different local MemoryFile.
+	// Neither mapping should force an async read.
 	mfC := newTestMemoryFile(t, filepath.Join(dir, "mfC"), false)
 	fdC, err := unix.Open(parentPagesPath, unix.O_RDONLY, 0)
 	if err != nil {
@@ -140,7 +178,11 @@ func TestDemandOnlyLoadsOnlyFaultedPagesAndZeroCopyPassthroughOnSave(t *testing.
 		t.Helper()
 		var mapped []byte
 		ok, err := mf.WithParentMapping(page21, func(fd int, off uint64) error {
-			if off != 21*hostarch.PageSize {
+			want := uint64(21 * hostarch.PageSize)
+			if layered && mf == mfB {
+				want -= 4 * hostarch.PageSize
+			}
+			if off != want {
 				t.Fatalf("bad source offset %d", off)
 			}
 			var err error
@@ -161,6 +203,15 @@ func TestDemandOnlyLoadsOnlyFaultedPagesAndZeroCopyPassthroughOnSave(t *testing.
 	}
 	mapPage(mfB)
 	sibling := mapPage(mfC)
+	if layered {
+		cross := memmap.FileRange{Start: fr.Start + 3*hostarch.PageSize, End: fr.Start + 5*hostarch.PageSize}
+		if ok, err := mfB.WithParentMapping(cross, func(int, uint64) error {
+			t.Fatal("mapped a range across two backing files")
+			return nil
+		}); ok || err != nil {
+			t.Fatalf("mixed range: mapped=%v err=%v", ok, err)
+		}
+	}
 
 	// Wait 40ms and verify ZERO eager prefetch occurred!
 	time.Sleep(40 * time.Millisecond)

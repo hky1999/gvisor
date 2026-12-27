@@ -1651,7 +1651,7 @@ type AsyncPagesFileLoad struct {
 	// using unloaded ranges. An error can be visible before this point.
 	drained chan struct{}
 
-	// parentMu pins the optional flat reader across platform mmap calls.
+	// parentMu pins the optional pages reader across platform mmap calls.
 	// Never hold mu while entering the platform or waiting for parentMu.
 	parentMu sync.RWMutex
 	parent   *stateio.FDReader
@@ -1904,7 +1904,7 @@ func StartAsyncPagesFileLoadWithOptions(ar stateio.AsyncReader, doneCallback fun
 		ops:              make([]aplOp, maxParallel),
 	}
 	if reader, ok := ar.(*stateio.FDReader); ok && !options.Prefetch {
-		if _, size := reader.ParentMapping(); size != 0 {
+		if reader.ParentSize() != 0 {
 			apfl.parent = reader
 		}
 	}
@@ -1963,8 +1963,8 @@ func (f *MemoryFile) HasParentMapping() bool {
 	return false
 }
 
-// WithParentMapping borrows an immutable flat pages FD only for a range
-// wholly covered by one still-unloaded extent. Never infer offsets from
+// WithParentMapping borrows an immutable FD only for a range wholly covered
+// by one still-unloaded extent and one physical run. Never infer offsets from
 // MemoryFile offsets or a previous dirty epoch. A concurrent internal read
 // can materialize identical data. The caller holds private COW PMAs stable
 // throughout, excluding writes and reuse, and maps the FD read-only.
@@ -1979,7 +1979,7 @@ func (f *MemoryFile) WithParentMapping(fr memmap.FileRange, mapReadOnly func(int
 	if pf.parent == nil || pf.abort.Load() || pf.err() != nil {
 		return false, nil
 	}
-	fd, size := pf.parent.ParentMapping()
+	size := pf.parent.ParentSize()
 	pf.mu.Lock()
 	seg := amfl.unloaded.FindSegment(fr.Start)
 	if !seg.Ok() || seg.End() < fr.End || seg.ValuePtr().started {
@@ -1991,7 +1991,12 @@ func (f *MemoryFile) WithParentMapping(fr memmap.FileRange, mapReadOnly func(int
 	if base > size || delta > size-base || fr.Length() > size-base-delta || base%hostarch.PageSize != 0 {
 		return false, io.ErrUnexpectedEOF
 	}
-	return true, mapReadOnly(fd, base+delta)
+	fd, off, ok := pf.parent.ParentMapping(base+delta, fr.Length())
+	if !ok || off%hostarch.PageSize != 0 {
+		// Mappings need one contiguous, host-page-aligned source.
+		return false, nil
+	}
+	return true, mapReadOnly(fd, off)
 }
 
 // AsyncLoadMapUnit returns the platform mapping granularity while loading, or

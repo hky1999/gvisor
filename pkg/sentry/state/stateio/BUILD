@@ -30,6 +30,7 @@ go_library(
         "//pkg/hostarch",
         "//pkg/log",
         "//pkg/memutil",
+        "//pkg/sentry/checkpoint",
         "//pkg/sentry/hostfd",
         "//pkg/sentry/memmap",
         "//pkg/sync",
@@ -43,6 +44,7 @@ go_test(
     srcs = [
         "bufreader_test.go",
         "bufwriter_test.go",
+        "fdreader_test.go",
         "fdwriter_test.go",
         "ioreader_test.go",
         "iowriter_test.go",
@@ -51,6 +53,7 @@ go_test(
     deps = [
         "//pkg/cleanup",
         "//pkg/rand",
+        "//pkg/sentry/checkpoint",
         "//pkg/sentry/memmap",
         "@org_golang_x_sys//unix:go_default_library",
     ],
