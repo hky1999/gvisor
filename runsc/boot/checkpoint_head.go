@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/fd"
@@ -24,23 +25,36 @@ const (
 
 // CheckpointHead is a bounded set of immutable references. Files are in order:
 // pages, optionally complete root, optionally previous frozen upper and its
-// ownership map, optionally the original read-only root used by lazy restore.
-// The last file stays fixed even when the tracking generation advances.
+// ownership map, optional RAM base, then the optional original read-only root.
 type CheckpointHead struct {
 	urpc.FilePayload
 	Generation                             string
 	Digest, OriginDigest, OriginGeneration string
 	MainBytes                              int64
+	RAMBase                                *checkpoint.RAMBase
 	Root, Frozen, Origin                   bool
 	// OriginData identifies data in the immutable origin even if the
 	// storage provider does not implement SEEK_HOLE.
 	OriginData []checkpoint.FilestoreExtent
 }
 
+// BaseFile returns the immutable input for the next generation. A flat
+// checkpoint can itself become the first base.
+func (h *CheckpointHead) BaseFile() *os.File {
+	if h.RAMBase == nil {
+		return h.Files[0]
+	}
+	i := len(h.Files) - 1
+	if h.Origin {
+		i--
+	}
+	return h.Files[i]
+}
+
 // Validate checks the descriptor contract on both sides of the control socket.
 func (h *CheckpointHead) Validate() error {
 	if h.Generation == "" {
-		if len(h.Files) == 0 && !h.Root && !h.Frozen && !h.Origin && h.MainBytes == 0 {
+		if len(h.Files) == 0 && !h.Root && !h.Frozen && !h.Origin && h.MainBytes == 0 && h.RAMBase == nil {
 			return nil
 		}
 		return fmt.Errorf("files without a checkpoint generation")
@@ -52,6 +66,9 @@ func (h *CheckpointHead) Validate() error {
 	if h.Frozen {
 		n += 2
 	}
+	if h.RAMBase != nil {
+		n++
+	}
 	if h.Origin {
 		n++
 	}
@@ -61,6 +78,10 @@ func (h *CheckpointHead) Validate() error {
 	if len(h.Files) != n || (!h.Root && (h.Frozen || h.Origin)) || h.MainBytes < 0 || h.MainBytes%4096 != 0 {
 		return fmt.Errorf("invalid checkpoint baseline descriptor layout")
 	}
+	if err := h.RAMBase.Validate(h.MainBytes); err != nil {
+		return err
+	}
+	var pages unix.Stat_t
 	for i, f := range h.Files {
 		var st unix.Stat_t
 		if err := unix.Fstat(int(f.Fd()), &st); err != nil {
@@ -73,6 +94,11 @@ func (h *CheckpointHead) Validate() error {
 		if flags&unix.O_ACCMODE != unix.O_RDONLY || flags&unix.O_PATH != 0 || st.Mode&unix.S_IFMT != unix.S_IFREG ||
 			(i == 0 && st.Size < h.MainBytes) {
 			return fmt.Errorf("invalid read-only checkpoint descriptor %d", i)
+		}
+		if i == 0 {
+			pages = st
+		} else if h.RAMBase != nil && f == h.BaseFile() && (st.Size != h.RAMBase.Size || (st.Dev == pages.Dev && st.Ino == pages.Ino)) {
+			return fmt.Errorf("invalid RAM base descriptor")
 		}
 	}
 	return nil
@@ -182,6 +208,7 @@ type ImageManifest struct {
 	Generation string                            `json:"generation"`
 	MainBytes  int64                             `json:"main_logical_bytes"`
 	PagesBytes int64                             `json:"pages_bytes"`
+	RAMBase    *checkpoint.RAMBase               `json:"ram_base,omitempty"`
 	StateBytes int64                             `json:"state_bytes"`
 	MetaBytes  int64                             `json:"meta_bytes"`
 	Root       *checkpoint.FilestoreSidecarEntry `json:"root,omitempty"`
@@ -221,9 +248,11 @@ func (reader *RestoreOpts) VerifyPublishedImage(generation string, published *Re
 	if reader == published {
 		return nil
 	}
-	if len(reader.Files) != len(published.Files) {
+	if len(reader.Files) != len(published.Files) || reader.HaveRAMBase != published.HaveRAMBase ||
+		reader.FilestoreBaselineFile != published.FilestoreBaselineFile {
 		return fmt.Errorf("published checkpoint views have different members")
 	}
+	var pages os.FileInfo
 	for i, f := range published.Files {
 		want, err := reader.Files[i].Stat()
 		if err != nil {
@@ -235,6 +264,11 @@ func (reader *RestoreOpts) VerifyPublishedImage(generation string, published *Re
 		}
 		if !got.Mode().IsRegular() || got.Size() != want.Size() {
 			return fmt.Errorf("published checkpoint member %d differs between views", i)
+		}
+		if i == 3 {
+			pages = got
+		} else if published.HaveRAMBase && i == len(published.Files)-1 && os.SameFile(pages, got) {
+			return fmt.Errorf("published RAM base aliases pages.img")
 		}
 		if i == 0 {
 			sum := sha256.New()
@@ -251,7 +285,7 @@ func (reader *RestoreOpts) VerifyPublishedImage(generation string, published *Re
 
 // unpackImage validates a complete image. The first file is the commit marker.
 func (o *RestoreOpts) unpackImage() error {
-	if o.HaveDeviceFile || o.SplitFSRestore || o.UseCheckpointGofer || o.memoryGeneration != "" || (len(o.Files) != 4 && len(o.Files) != 5) {
+	if o.HaveDeviceFile || o.SplitFSRestore || o.UseCheckpointGofer || o.memoryGeneration != "" || len(o.Files) < 4 || len(o.Files) > 6 {
 		return fmt.Errorf("invalid automatic restore descriptors")
 	}
 	m := o.Files[0]
@@ -269,7 +303,11 @@ func (o *RestoreOpts) unpackImage() error {
 	if err := dec.Decode(&im); err != nil {
 		return err
 	}
-	if dec.Decode(new(any)) != io.EOF || im.Version != 1 || im.Generation == "" || im.MainBytes < 0 ||
+	wantVersion := 1
+	if im.RAMBase != nil {
+		wantVersion = 2
+	}
+	if dec.Decode(new(any)) != io.EOF || im.Version != wantVersion || (im.RAMBase != nil) != o.HaveRAMBase || im.Generation == "" || im.MainBytes < 0 ||
 		im.MainBytes%4096 != 0 || im.PagesBytes < im.MainBytes || im.PagesBytes%4096 != 0 || im.StateBytes <= 0 || im.MetaBytes <= 0 {
 		return fmt.Errorf("invalid checkpoint manifest")
 	}
@@ -280,9 +318,16 @@ func (o *RestoreOpts) unpackImage() error {
 		}
 		sizes = append(sizes, int64(im.Root.SizeBytes))
 	}
+	if im.RAMBase != nil {
+		if err := im.RAMBase.Validate(im.MainBytes); err != nil {
+			return err
+		}
+		sizes = append(sizes, im.RAMBase.Size)
+	}
 	if len(o.Files) != 1+len(sizes) {
 		return fmt.Errorf("checkpoint root descriptor mismatch")
 	}
+	var pages os.FileInfo
 	for i, want := range sizes {
 		fi, err := o.Files[i+1].Stat()
 		if err != nil {
@@ -290,6 +335,11 @@ func (o *RestoreOpts) unpackImage() error {
 		}
 		if !fi.Mode().IsRegular() || fi.Size() != want {
 			return fmt.Errorf("invalid checkpoint file %d", i)
+		}
+		if i == 2 {
+			pages = fi
+		} else if im.RAMBase != nil && i == len(sizes)-1 && os.SameFile(pages, fi) {
+			return fmt.Errorf("RAM base aliases pages.img")
 		}
 	}
 	if im.Root == nil && len(im.RootData) > 0 || len(im.RootData) > MaxDataRanges {
@@ -317,5 +367,6 @@ func (o *RestoreOpts) unpackImage() error {
 	o.imageDigest = fmt.Sprintf("%x", sum.Sum(nil))
 	o.memoryGeneration = im.Generation
 	o.mainBytes = im.MainBytes
+	o.ramBase = im.RAMBase
 	return nil
 }

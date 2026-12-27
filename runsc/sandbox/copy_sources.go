@@ -115,7 +115,7 @@ func parseSources(raw string) (sourceSpec, error) {
 	seen := make(map[[2]string]bool)
 	for _, c := range spec.Candidates {
 		key := [2]string{c.Role, c.Generation}
-		if seen[key] || c.Generation == "" || len(c.Digest) != 64 || (c.Role != "pages.img" && c.Role != "filestore-0") {
+		if seen[key] || c.Generation == "" || len(c.Digest) != 64 || (c.Role != "pages.img" && c.Role != "pages.base" && c.Role != "filestore-0") {
 			return sourceSpec{}, fmt.Errorf("invalid or duplicate copy candidate")
 		}
 		seen[key] = true
@@ -145,6 +145,10 @@ func (spec sourceSpec) bind(dir string, head *boot.CheckpointHead, replay []sour
 		if head.Generation != "" {
 			readers = append(readers, head.Files[0])
 			want = append(want, sourceBinding{Role: "pages.img", Generation: head.Generation, Digest: head.Digest})
+			if head.RAMBase != nil {
+				readers = append(readers, head.BaseFile())
+				want = append(want, sourceBinding{Role: "pages.base", Generation: head.Generation, Digest: head.Digest})
+			}
 		}
 		if head.Origin {
 			readers = append(readers, head.Files[len(head.Files)-1])

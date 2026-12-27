@@ -30,6 +30,32 @@ Each output has a complete `runsc/` directory with a manifest, state, split page
 
 The Sentry retains open references to the immutable restore origin and committed tracking head. Dirty tracking advances only after publication. Write protection also records writes between capture and commit. A failed online publication retains the old generation. An incremental stopping checkpoint prepares its inputs in a private recovery directory. A confirmed capture write error, including local ENOSPC, resumes the source. Fix the error and retry on that instance. Once capture succeeds, the source stops and publication can be retried from the retained files. Retry a failed publication with the same checkpoint command and instance, using an empty destination if the original storage is full. Keep the runtime state and private workspace until recovery completes. If the RPC outcome is unknown and the sidecar or receipts are incomplete, retain the workspace for inspection. Never discard a pending stopping capture by deleting the runtime state.
 
+### Experimental RAM layout on this branch
+
+The first capture is flat. When possible, a later incremental save creates
+an immutable hard link named `pages.base` inside the new image directory.
+Its version 2 manifest maps logical main-memory ranges into that file.
+All other bytes, including the entire private MemoryFile tail, come from
+the sparse `pages.img` at their logical offsets. An unchanged previous
+delta range is copied into the new delta. A fault never follows a chain
+of manifests. Both files and the manifest must travel with the image.
+
+Saving again can reuse the same base inode even after an older directory
+is removed. Readers on one mount can then reuse cached base pages. Separate
+clients, independent full captures, and copies to new inodes have no such
+guarantee. Summing file lengths overcounts storage. Count unique inodes
+and allocated blocks, and account separately for any shared extents.
+
+Treat each lineage as one trust domain. Anyone allowed to read the raw
+base file can also read bytes that later snapshots have overwritten or
+freed. Deleting the older directory does not erase those bytes. Only use
+this experiment with trusted immutable storage and matching runtimes.
+
+If the base cannot be linked, there are no surviving base pages, or the
+index needs more than 1024 sorted runs, publication materializes a flat
+version 1 image. A later save can use it as a new base. A real I/O error
+still aborts publication. RWFS keeps its existing layout.
+
 ### Storage contract
 
 The storage provider must expose stable regular files, positioned I/O, directory rename and synchronization. While the sandbox is quiescent, runsc first tries `FICLONE` to freeze a private writable layer into a new file. If cloning is unsupported, it copies sparse data ranges. Range copies during capture and publication use `copy_file_range` with a buffered fallback. A full save after lazy restore still materializes the complete view.

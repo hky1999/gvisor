@@ -66,15 +66,21 @@ func restoreImage(path, pins string, opt *boot.RestoreOpts) error {
 		return err
 	}
 	defer dir.Close()
-	for i, name := range []string{"manifest.json", "checkpoint.img", "pages_meta.img", "pages.img", "filestore-0"} {
+	for i, name := range []string{"manifest.json", "checkpoint.img", "pages_meta.img", "pages.img", "filestore-0", "pages.base"} {
 		f, _, err := openRegularAtNoFollow(int(dir.Fd()), name, filepath.Join(dir.Name(), name))
-		if i == 4 && errors.Is(err, os.ErrNotExist) {
-			break
+		if i >= 4 && errors.Is(err, os.ErrNotExist) {
+			continue
 		}
 		if err != nil {
 			return fmt.Errorf("opening checkpoint %s: %w", name, err)
 		}
 		opt.Files = append(opt.Files, f)
+		if i == 4 {
+			opt.FilestoreBaselineFile = true
+		}
+		if i == 5 {
+			opt.HaveRAMBase = true
+		}
 	}
 	if pins != "" {
 		if err := retainFiles(filepath.Join(pins, "origin"), opt.Files[3:]); err != nil {
@@ -82,7 +88,6 @@ func restoreImage(path, pins string, opt *boot.RestoreOpts) error {
 		}
 	}
 	opt.AutoHead = true
-	opt.FilestoreBaselineFile = len(opt.Files) == 5
 	return nil
 }
 
@@ -232,6 +237,9 @@ func (s *Sandbox) automaticCheckpoint(conf *config.Config, cid, path string, opt
 		files := next.Files[:1]
 		if next.Root {
 			files = next.Files[:2]
+		}
+		if next.RAMBase != nil {
+			files = append(files[:len(files):len(files)], next.BaseFile())
 		}
 		if err := retainFiles(pin, files); err != nil {
 			return err
@@ -407,6 +415,10 @@ func (opts *CheckpointOpts) assembleImage(out, raw, frozen string, head *boot.Ch
 		im.RootData = c.data
 		next.Root = true
 		next.Frozen = true
+	}
+	if im.RAMBase != nil {
+		paths = append(paths, filepath.Join(out, "pages.base"))
+		next.RAMBase = im.RAMBase
 	}
 	next.Generation = im.Generation
 	next.MainBytes = im.MainBytes

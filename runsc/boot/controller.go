@@ -603,7 +603,9 @@ type RestoreOpts struct {
 	// AutoHead marks a complete incremental image. Only unpackImage may
 	// derive the generation and page layout from its manifest.
 	AutoHead         bool
+	HaveRAMBase      bool
 	originData       []checkpoint.FilestoreExtent
+	ramBase          *checkpoint.RAMBase
 	imageDigest      string
 	mainBytes        int64
 	memoryGeneration string
@@ -612,7 +614,7 @@ type RestoreOpts struct {
 	// 2. optional checkpoint pages metadata file.
 	// 3. optional checkpoint pages file.
 	// 4. optional root filestore baseline.
-	// 5. optional platform device file (always last when HaveDeviceFile is true).
+	// 5. optional RAM base file (automatic images only) or platform device.
 	urpc.FilePayload
 	HavePagesFile  bool
 	HaveDeviceFile bool
@@ -656,6 +658,9 @@ func (o *RestoreOpts) validate(conf *config.Config) error {
 		want += 2
 	}
 	if baseline {
+		want++
+	}
+	if o.ramBase != nil {
 		want++
 	}
 	if o.HaveDeviceFile {
@@ -721,7 +726,14 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error) 
 		head.Files = append(head.Files, o.Files[2])
 		if head.Root {
 			head.OriginGeneration, head.OriginDigest = head.Generation, head.Digest
-			head.Files = append(head.Files, o.Files[3], o.Files[3])
+			head.Files = append(head.Files, o.Files[3])
+		}
+		if o.ramBase != nil {
+			head.RAMBase = o.ramBase
+			head.Files = append(head.Files, o.Files[len(o.Files)-1])
+		}
+		if head.Origin {
+			head.Files = append(head.Files, o.Files[3])
 		}
 		if err := head.Validate(); err != nil {
 			return err
@@ -887,6 +899,19 @@ func getRestoreReadersForLocalCheckpointFiles(o *RestoreOpts, conf *config.Confi
 		return nil, nil, nil, err
 	}
 	maxReadBytes, maxParallel := conf.RestorePageReadParams()
+	reader := stateio.NewPagesFileFDReader(int32(pagesFile.Release()), maxReadBytes, maxParallel)
+	cu.Add(func() { reader.Close() })
+	if o.ramBase != nil {
+		base, err := o.ReleaseFD(len(o.Files) - 1)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if err := reader.SetRAMBase(int32(base.FD()), o.ramBase); err != nil {
+			base.Close()
+			return nil, nil, nil, err
+		}
+		base.Release()
+	}
 	cu.Release()
 	// //pkg/state/wire reads one byte at a time; buffer reads from
 	// pagesMetadataFile to avoid making one syscall per read. For the state
@@ -894,7 +919,7 @@ func getRestoreReadersForLocalCheckpointFiles(o *RestoreOpts, conf *config.Confi
 	// compressio.Reader or compressio.NewSimpleReader().
 	return stateFile,
 		stateio.NewBufioReadCloser(pagesMetadataFile),
-		stateio.NewPagesFileFDReader(int32(pagesFile.Release()), maxReadBytes, maxParallel),
+		reader,
 		nil
 }
 

@@ -681,6 +681,12 @@ func TestCheckpointNamespaces(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "runsc"), 0700); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, "runsc", "pages.base"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckLocalCapture(filepath.Join(dir, "runsc"), nil); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("accepted layered RAM as a flat checkpoint: %v", err)
+	}
 	if err := CheckLocalCapture(dir, nil); !errors.Is(err, fs.ErrExist) {
 		t.Fatalf("flat save with reserved directory: %v", err)
 	}

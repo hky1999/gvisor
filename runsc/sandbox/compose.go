@@ -126,6 +126,71 @@ type pageDelta struct {
 	} `json:"inherited"`
 }
 
+// inherited resolves this capture's immediate parent offsets into at most
+// two immutable files. A flat parent is itself the candidate base. The same
+// walk can materialize a complete stream when linking is unavailable.
+func (d *pageDelta) inherited(head *boot.CheckpointHead, visit func(base bool, out, off, length int64) error) error {
+	for _, r := range d.Runs {
+		for pos := int64(0); pos < r.Size; {
+			base, off, span := head.RAMBase.Resolve(r.Old + pos)
+			n := min(span, r.Size-pos)
+			if err := visit(base || head.RAMBase == nil, r.Out+pos, off, n); err != nil {
+				return err
+			}
+			pos += n
+		}
+	}
+	return nil
+}
+
+// linkBase only publishes a self-contained image. The exact index is
+// bounded; coarsening it would expose stale pages. Fall back to the flat
+// layout if fragmented, reordered or no longer linkable.
+func (c *imageCopier) linkBase(out string, d *pageDelta, head *boot.CheckpointHead) (*checkpoint.RAMBase, error) {
+	if len(d.Runs) == 0 {
+		return nil, nil
+	}
+	src := c.copySource(head.BaseFile())
+	st, err := src.Stat()
+	if err != nil {
+		return nil, err
+	}
+	b := &checkpoint.RAMBase{Size: st.Size()}
+	err = d.inherited(head, func(base bool, out, off, length int64) error {
+		if !base {
+			return nil
+		}
+		if n := len(b.Runs); n > 0 {
+			last := &b.Runs[n-1]
+			if last.Out+last.Length == out && last.Off+last.Length == off {
+				last.Length += length
+				return nil
+			}
+			if n == checkpoint.MaxBaseRuns || off < last.Off+last.Length {
+				return errFlattenRAM
+			}
+		}
+		b.Runs = append(b.Runs, checkpoint.BaseRun{Out: out, Off: off, Length: length})
+		return nil
+	})
+	if err == errFlattenRAM || len(b.Runs) == 0 {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := b.Validate(d.Main); err != nil {
+		return nil, err
+	}
+	id, err := linkInput(src, filepath.Join(out, "pages.base"))
+	if err != nil || id == nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+var errFlattenRAM = errors.New("RAM base index cannot represent inherited ranges")
+
 func (c *imageCopier) pages(out string, packed, side *os.File, head *boot.CheckpointHead, im *imageManifest, disposable bool) error {
 	st, err := packed.Stat()
 	if err != nil {
@@ -163,15 +228,30 @@ func (c *imageCopier) pages(out string, packed, side *os.File, head *boot.Checkp
 			return nil
 		}
 	}
+	im.RAMBase, err = c.linkBase(out, &d, head)
+	if err != nil {
+		return err
+	}
+	if im.RAMBase != nil {
+		im.Version = 2
+	}
 	return writeImageFile(out, "pages.img", func(dst *os.File) error {
 		if err := dst.Truncate(im.PagesBytes); err != nil {
 			return err
 		}
-		// Inherit first, before writing any new pages to the target.
-		for _, r := range d.Runs {
-			if err := c.copyAt(dst, head.Files[0], r.Out, r.Old, r.Size); err != nil {
-				return err
+		// Keep the logical offsets, leaving holes for the indexed base.
+		// Surviving ranges from the old delta are copied into this one.
+		if err := d.inherited(head, func(base bool, out, off, n int64) error {
+			src := head.Files[0]
+			if base {
+				if im.RAMBase != nil {
+					return nil
+				}
+				src = head.BaseFile()
 			}
+			return c.copyAt(dst, src, out, off, n)
+		}); err != nil {
+			return err
 		}
 		var in, out int64
 		for _, r := range d.Runs {

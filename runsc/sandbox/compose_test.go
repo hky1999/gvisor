@@ -58,6 +58,116 @@ func TestComposePages(t *testing.T) {
 	}
 }
 
+// The private tail is never inherited. G2 removes a page before the
+// previous delta, so both its data and its base move in the logical stream.
+func TestCumulativeRAMBase(t *testing.T) {
+	const page = 4096
+	pages := func(values ...byte) []byte {
+		var b []byte
+		for _, v := range values {
+			b = append(b, bytes.Repeat([]byte{v}, page)...)
+		}
+		return b
+	}
+	original := testImageFile(t, pages(1, 2, 3, 4, 99))
+	g0 := boot.CheckpointHead{Generation: "g0", MainBytes: 4 * page}
+	g0.Files = []*os.File{original}
+	save := func(h *boot.CheckpointHead, generation, delta string, packed, want []byte, layered bool) *boot.CheckpointHead {
+		t.Helper()
+		dir := t.TempDir()
+		im := imageManifest{Version: 1, Generation: generation}
+		c := imageCopier{stats: &im.Stats}
+		if err := c.pages(dir, testImageFile(t, packed), testImageFile(t, []byte(delta)), h, &im, true); err != nil {
+			t.Fatal(err)
+		}
+		if (im.RAMBase != nil) != layered || (im.Version == 2) != layered {
+			t.Fatalf("wrong layout: %+v", im)
+		}
+		next := &boot.CheckpointHead{Generation: generation, MainBytes: im.MainBytes, RAMBase: im.RAMBase}
+		t.Cleanup(next.Close)
+		open := func(name string) *os.File {
+			f, err := os.Open(filepath.Join(dir, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			next.Files = append(next.Files, f)
+			return f
+		}
+		f := open("pages.img")
+		data, err := os.ReadFile(f.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if layered {
+			base := open("pages.base")
+			old, _ := original.Stat()
+			cur, _ := base.Stat()
+			if !os.SameFile(old, cur) {
+				t.Fatal("base inode changed")
+			}
+			for _, r := range im.RAMBase.Runs {
+				b := data[r.Out : r.Out+r.Length]
+				if !bytes.Equal(b, make([]byte, len(b))) {
+					t.Fatal("base bytes copied to delta")
+				}
+				if _, err := base.ReadAt(b, r.Off); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if err := next.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(data, want) {
+			t.Fatal("incorrect cumulative RAM stream")
+		}
+		return next
+	}
+	g1 := save(&g0, "g1", `{"generation":"g1","parent":"g0","main_logical_bytes":16384,"inherited":[{"out_logical_off":0,"parent_pages_off":0,"length":4096},{"out_logical_off":8192,"parent_pages_off":8192,"length":8192}]}`, pages(5, 98), pages(1, 5, 3, 4, 98), true)
+	if err := os.Remove(original.Name()); err != nil {
+		t.Fatal(err)
+	}
+	g2 := save(g1, "g2", `{"generation":"g2","parent":"g1","main_logical_bytes":12288,"inherited":[{"out_logical_off":0,"parent_pages_off":4096,"length":8192}]}`, pages(6, 97), pages(5, 3, 6, 97), true)
+	work := t.TempDir()
+	if err := prepareStop(work, g2, "g3", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := armStop(work); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []*boot.CheckpointHead{g1, g2} {
+		for _, f := range h.Files {
+			if err := os.Remove(f.Name()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	intent, err := pendingStop(work)
+	if err != nil || intent == nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	broken := *intent
+	broken.RAMBase = nil
+	if err := broken.bind(work, "", sourceSpec{}, &boot.CheckpointHead{}); err == nil {
+		t.Fatal("replayed sparse parent without base index")
+	}
+	var retry boot.CheckpointHead
+	defer retry.Close()
+	if err := intent.bind(work, "", sourceSpec{}, &retry); err != nil {
+		t.Fatal(err)
+	}
+	d3 := `{"generation":"g3","parent":"g2","main_logical_bytes":12288,"inherited":[{"out_logical_off":0,"parent_pages_off":0,"length":12288}]}`
+	g3 := save(&retry, "g3", d3, pages(96), pages(5, 3, 6, 96), true)
+	// Without any linkable name, use the very same inherited ranges
+	// to materialize a flat image. The delta's holes must not leak.
+	for _, f := range []*os.File{g3.BaseFile(), retry.BaseFile()} {
+		if err := os.Remove(f.Name()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save(&retry, "g3", d3, pages(96), pages(5, 3, 6, 96), false)
+}
+
 func TestRootOwnedHole(t *testing.T) {
 	data := bytes.Repeat([]byte{7}, 3*4096)
 	origin := testImageFile(t, data)
@@ -637,6 +747,63 @@ func TestStoppedReplayVerifiesImageBeforeCleanup(t *testing.T) {
 	if _, err := os.Stat(work); !os.IsNotExist(err) {
 		t.Fatalf("stale work after recovery: %v", err)
 	}
+}
+
+func TestStoppedReplayChecksRAMBaseBeforeCleanup(t *testing.T) {
+	im := imageManifest{
+		Version: 2, Generation: "new", MainBytes: 4096, PagesBytes: 4096, StateBytes: 1, MetaBytes: 1,
+		RAMBase: &checkpoint.RAMBase{Size: 4096, Runs: []checkpoint.BaseRun{{Length: 4096}}},
+	}
+	image := func() string {
+		t.Helper()
+		dir := t.TempDir()
+		staged := filepath.Join(dir, ".pending")
+		if err := os.Mkdir(staged, 0700); err != nil {
+			t.Fatal(err)
+		}
+		for name, size := range map[string]int{"checkpoint.img": 1, "pages_meta.img": 1, "pages.img": 4096, "pages.base": 4096} {
+			if err := os.WriteFile(filepath.Join(staged, name), make([]byte, size), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := publishImage(staged, filepath.Join(dir, automaticDir), &im, &boot.CheckpointHead{}); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	work, dest := t.TempDir(), image()
+	ro, err := openImageDir(image())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	if err := finishStoppedImage(dest, t.TempDir(), im.Generation, int(ro.Fd())); err != nil {
+		t.Fatalf("valid RAM base: %v", err)
+	}
+	reject := func(fd int) {
+		t.Helper()
+		if err := finishStoppedImage(dest, work, im.Generation, fd); err == nil {
+			t.Fatal("accepted an invalid RAM base")
+		}
+		if _, err := os.Stat(work); err != nil {
+			t.Fatalf("lost retry material: %v", err)
+		}
+	}
+	dir := filepath.Join(dest, automaticDir)
+	base, root := filepath.Join(dir, "pages.base"), filepath.Join(dir, "filestore-0")
+	// Same count and sizes, but the fifth file has a different role.
+	if err := os.Rename(base, root); err != nil {
+		t.Fatal(err)
+	}
+	reject(int(ro.Fd()))
+	if err := os.Link(filepath.Join(dir, "pages.img"), base); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(root); err != nil {
+		t.Fatal(err)
+	}
+	reject(0)
+	reject(int(ro.Fd()))
 }
 
 func TestStopDispatchBoundary(t *testing.T) {

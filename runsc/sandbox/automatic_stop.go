@@ -28,6 +28,8 @@ type stopIntent struct {
 	OriginInode uint64
 	Data        []checkpoint.FilestoreExtent
 	ParentLink  *sourceID
+	RAMBase     *checkpoint.RAMBase
+	BaseLink    *sourceID
 	OriginLink  *sourceID
 }
 
@@ -43,6 +45,7 @@ func stageStopInput(work, name string, src *os.File, copyInput func(*os.File) er
 
 func prepareStop(work string, head *boot.CheckpointHead, gen string, sources []sourceBinding) error {
 	intent := stopIntent{Sources: sources, Generation: gen, Parent: head.Generation, MainBytes: head.MainBytes, Data: head.OriginData}
+	intent.RAMBase = head.RAMBase
 	c := imageCopier{stats: &copyStats{}}
 	if sources == nil && head.Generation != "" {
 		var err error
@@ -52,6 +55,17 @@ func prepareStop(work string, head *boot.CheckpointHead, gen string, sources []s
 		if err != nil {
 			return err
 		}
+	}
+	if sources == nil && head.RAMBase != nil {
+		// Retain the second immutable input before the Sentry can exit.
+		src := head.BaseFile()
+		id, err := stageStopInput(work, "pages.base", src, func(dst *os.File) error {
+			return c.copyAt(dst, src, 0, 0, head.RAMBase.Size)
+		})
+		if err != nil {
+			return err
+		}
+		intent.BaseLink = id
 	}
 	if sources != nil && head.Origin {
 		intent.OriginInode = sources[len(sources)-1].Reader.Ino
@@ -170,6 +184,13 @@ func openStopInput(path string, linked *sourceID) (*os.File, error) {
 // bind restores the exact sources selected before stopping. It never
 // contacts the Sentry and is not needed once the output is committed.
 func (intent *stopIntent) bind(work, path string, provider sourceSpec, head *boot.CheckpointHead) error {
+	if err := intent.RAMBase.Validate(intent.MainBytes); err != nil {
+		return err
+	}
+	if intent.RAMBase != nil && intent.Parent == "" {
+		return fmt.Errorf("stopping base without a parent")
+	}
+	head.RAMBase = intent.RAMBase
 	if intent.Sources != nil {
 		n := 0
 		if intent.Parent != "" {
@@ -178,11 +199,18 @@ func (intent *stopIntent) bind(work, path string, provider sourceSpec, head *boo
 				return fmt.Errorf("invalid stopping memory receipt")
 			}
 		}
-		if intent.OriginInode != 0 {
+		if intent.RAMBase != nil {
+			if len(intent.Sources) <= n || intent.Sources[n].Role != "pages.base" || intent.Sources[n].Generation != intent.Parent ||
+				intent.Sources[n].Digest != intent.Sources[0].Digest || intent.Sources[n].Reader.Size != intent.RAMBase.Size {
+				return fmt.Errorf("invalid stopping RAM base receipt")
+			}
 			n++
-			if len(intent.Sources) != 2 || intent.Sources[1].Role != "filestore-0" || intent.Sources[1].Reader.Ino != intent.OriginInode {
+		}
+		if intent.OriginInode != 0 {
+			if len(intent.Sources) <= n || intent.Sources[n].Role != "filestore-0" || intent.Sources[n].Reader.Ino != intent.OriginInode {
 				return fmt.Errorf("invalid stopping root receipt")
 			}
+			n++
 		}
 		if len(intent.Sources) != n {
 			return fmt.Errorf("invalid stopping receipt count")
@@ -200,6 +228,13 @@ func (intent *stopIntent) bind(work, path string, provider sourceSpec, head *boo
 		head.OriginData = intent.Data
 		return nil
 	}
+	if intent.RAMBase == nil {
+		// A partial or mixed workspace must not turn the sparse delta
+		// into a flat stream.
+		if err := rejectMarkerAt(unix.AT_FDCWD, filepath.Join(work, "pages.base")); err != nil {
+			return err
+		}
+	}
 	if intent.Parent != "" {
 		f, err := openStopInput(filepath.Join(work, "parent"), intent.ParentLink)
 		if err != nil {
@@ -214,6 +249,17 @@ func (intent *stopIntent) bind(work, path string, provider sourceSpec, head *boo
 		// Only the main stream is eligible for inheritance.
 		if st.Size() < head.MainBytes || (intent.ParentLink == nil && st.Size() != head.MainBytes) {
 			return fmt.Errorf("stopping parent size changed")
+		}
+	}
+	if intent.RAMBase != nil {
+		f, err := openStopInput(filepath.Join(work, "pages.base"), intent.BaseLink)
+		if err != nil {
+			return err
+		}
+		head.Files = append(head.Files, f)
+		st, err := f.Stat()
+		if err != nil || st.Size() != intent.RAMBase.Size {
+			return fmt.Errorf("stopping RAM base size changed")
 		}
 	}
 	if intent.OriginInode != 0 {
