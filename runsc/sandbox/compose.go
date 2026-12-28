@@ -116,14 +116,77 @@ func (c *imageCopier) bufferedAt(dst, src *os.File, out, in, n int64) error {
 }
 
 type pageDelta struct {
-	Generation string `json:"generation"`
-	Parent     string `json:"parent"`
-	Main       int64  `json:"main_logical_bytes"`
-	Runs       []struct {
-		Out  int64 `json:"out_logical_off"`
-		Old  int64 `json:"parent_pages_off"`
-		Size int64 `json:"length"`
-	} `json:"inherited"`
+	Generation string    `json:"generation"`
+	Parent     string    `json:"parent"`
+	Main       int64     `json:"main_logical_bytes"`
+	Runs       []pageRun `json:"inherited"`
+}
+
+type pageRun struct {
+	Out  int64 `json:"out_logical_off"`
+	Old  int64 `json:"parent_pages_off"`
+	Size int64 `json:"length"`
+}
+
+// pageBatch returns a single run for range copying, or a dense group
+// and the number of packed bytes interleaved with it. Require at least
+// 64 separated runs in 1 MiB: both inherited data and gaps must account
+// for at least ~1/4 of the window to justify reading and rewriting it.
+func pageBatch(runs []pageRun) (int, int64) {
+	const (
+		minRuns  = 64
+		maxBytes = 1 << 20
+	)
+	first := runs[0]
+	if len(runs) < minRuns || runs[minRuns-1].Out-first.Out >= maxBytes {
+		return 1, 0
+	}
+	end := first.Out
+	var gaps int64
+	n := 0
+	for _, r := range runs {
+		// One parent read is valid only while offsets advance together.
+		// Both ends were checked against their respective main streams.
+		if r.Out+r.Size-first.Out > maxBytes || r.Old-first.Old != r.Out-first.Out || (n > 0 && r.Out == end) {
+			break
+		}
+		gaps += r.Out - end
+		end = r.Out + r.Size
+		n++
+	}
+	if n < minRuns {
+		return 1, 0
+	}
+	return n, gaps
+}
+
+// writePageBatch leaves the original runs intact. Read the packed gaps
+// together and replace every stale byte before writing the window.
+func (c *imageCopier) writePageBatch(dst, parent, packed *os.File, runs []pageRun, in, gaps int64) error {
+	first, last := runs[0], runs[len(runs)-1]
+	size := last.Out + last.Size - first.Out
+	if int64(len(c.buf)) < size+gaps {
+		c.buf = make([]byte, size+gaps)
+	}
+	window, changes := c.buf[:size], c.buf[size:size+gaps]
+	if _, err := c.copySource(parent).ReadAt(window, first.Old); err != nil {
+		return err
+	}
+	if _, err := packed.ReadAt(changes, in); err != nil {
+		return err
+	}
+	start := first.Size
+	for _, r := range runs[1:] {
+		end := r.Out - first.Out
+		copy(window[start:end], changes[:end-start])
+		changes = changes[end-start:]
+		start = end + r.Size
+	}
+	if _, err := dst.WriteAt(window, first.Out); err != nil {
+		return err
+	}
+	c.stats.Buffered += size
+	return nil
 }
 
 func (c *imageCopier) pages(out string, packed, side *os.File, head *boot.CheckpointHead, im *imageManifest, disposable bool) error {
@@ -167,20 +230,33 @@ func (c *imageCopier) pages(out string, packed, side *os.File, head *boot.Checkp
 		if err := dst.Truncate(im.PagesBytes); err != nil {
 			return err
 		}
-		// Inherit first, before writing any new pages to the target.
-		for _, r := range d.Runs {
-			if err := c.copyAt(dst, head.Files[0], r.Out, r.Old, r.Size); err != nil {
-				return err
+		// Issue range copies before dirtying the output with buffered writes.
+		for runs := d.Runs; len(runs) > 0; {
+			n, _ := pageBatch(runs)
+			if n == 1 {
+				r := runs[0]
+				if err := c.copyAt(dst, head.Files[0], r.Out, r.Old, r.Size); err != nil {
+					return err
+				}
 			}
+			runs = runs[n:]
 		}
 		var in, out int64
-		for _, r := range d.Runs {
-			n := r.Out - out
-			if err := c.copyAt(dst, packed, out, in, n); err != nil {
+		for runs := d.Runs; len(runs) > 0; {
+			gap := runs[0].Out - out
+			if err := c.copyAt(dst, packed, out, in, gap); err != nil {
 				return err
 			}
-			in += n
-			out = r.Out + r.Size
+			in += gap
+			n, gaps := pageBatch(runs)
+			if n > 1 {
+				if err := c.writePageBatch(dst, head.Files[0], packed, runs[:n], in, gaps); err != nil {
+					return err
+				}
+				in += gaps
+			}
+			out = runs[n-1].Out + runs[n-1].Size
+			runs = runs[n:]
 		}
 		// The trailing private MemoryFiles are packed after the main stream.
 		return c.copyAt(dst, packed, out, in, st.Size()-in)
