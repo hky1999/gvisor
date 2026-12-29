@@ -110,6 +110,27 @@ func TestPageBatchLargeStream(t *testing.T) {
 	}
 }
 
+func TestPageBatchLongRun(t *testing.T) {
+	const p = checkpointPageSize
+	var runs []pageRun
+	var out int64
+	for i := 0; i < 33; i++ {
+		size := int64(p)
+		if i == 16 {
+			size = 256 << 10
+		}
+		runs = append(runs, pageRun{Out: out, Old: out + p, Size: size})
+		out += size + p
+	}
+	for _, want := range []int{16, 1, 16} {
+		n, gaps := pageBatch(runs, false)
+		if n != want || gaps != int64(want-1)*p {
+			t.Fatalf("got batch of %d with %d gap bytes, want %d runs", n, gaps, want)
+		}
+		runs = runs[n:]
+	}
+}
+
 func TestPageBatchDensity(t *testing.T) {
 	const p = checkpointPageSize
 	// One leading packed page and eight clean pages. Two adjacent

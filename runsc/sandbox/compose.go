@@ -148,6 +148,12 @@ func pageBatch(runs []pageRun, sameDevice bool) (n int, gaps int64) {
 	end := start
 	var packed int64
 	for i, r := range runs {
+		// Leave long, contiguous inheritance to a single range copy.
+		// Only split cross-device batches, where reading the parent
+		// can otherwise turn an inexpensive extent into a large write.
+		if !sameDevice && r.Size >= 256<<10 {
+			break
+		}
 		size := r.Out + r.Size - start
 		// A change in parent offset can leave adjacent output runs.
 		// Allow these inside a mixed window, but skip all-clean prefixes
