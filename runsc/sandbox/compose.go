@@ -130,13 +130,15 @@ type pageRun struct {
 }
 
 // pageBatch selects the longest dense prefix that fits in one window.
-// Keep range copies for isolated runs and sparse changes. Requiring at
-// least one packed byte in eight bounds the bytes rewritten per batch.
+// Allow a smaller batch across devices only if at least half of the data
+// changed, discounting the closing page of an alternating sequence.
+// For highly fragmented windows, keep the existing one-in-eight threshold.
 // Callers have already validated both streams and the output ordering.
 func pageBatch(runs []pageRun, sameDevice bool) (n int, gaps int64) {
+	const fragmented = 64
 	minRuns, maxBytes := 8, int64(4<<20)
 	if sameDevice {
-		minRuns, maxBytes = 64, 1<<20
+		minRuns, maxBytes = fragmented, 1<<20
 	}
 	start := runs[0].Out
 	if len(runs) < minRuns || runs[minRuns-1].Out-start >= maxBytes {
@@ -152,7 +154,7 @@ func pageBatch(runs []pageRun, sameDevice bool) (n int, gaps int64) {
 		}
 		packed += r.Out - end
 		end = r.Out + r.Size
-		if i+1 >= minRuns && 8*packed >= size {
+		if i+1 >= minRuns && 8*packed >= size && (i+1 >= fragmented || 2*packed+checkpointPageSize >= size) {
 			n, gaps = i+1, packed
 		}
 	}

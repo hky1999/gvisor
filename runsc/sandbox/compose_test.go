@@ -89,6 +89,36 @@ func TestPageBatch(t *testing.T) {
 	}
 }
 
+func TestPageBatchRewriteBudget(t *testing.T) {
+	const p = checkpointPageSize
+	// Keep a small mostly clean window as range copies. Heavy
+	// fragmentation still justifies batching on either device.
+	runs := make([]pageRun, 64)
+	for i := range runs {
+		off := 4 * int64(i) * p
+		runs[i] = pageRun{Out: off, Old: off, Size: 3 * p}
+	}
+	if n, gaps := pageBatch(runs[:63], false); n != 1 || gaps != 0 {
+		t.Fatalf("rewrote mostly clean runs across devices: (%d, %d)", n, gaps)
+	}
+	for _, local := range []bool{true, false} {
+		if n, _ := pageBatch(runs, local); n != len(runs) {
+			t.Fatalf("fragmented window changed: %d runs (local=%t)", n, local)
+		}
+	}
+	// An alternating sequence starts and ends with an inherited page.
+	// One additional clean page at the end must not dilute the prefix.
+	runs = runs[:32]
+	for i := range runs {
+		off := 2 * int64(i) * p
+		runs[i] = pageRun{Out: off, Old: off, Size: p}
+	}
+	runs[len(runs)-1].Size += p
+	if n, gaps := pageBatch(runs, false); n != 31 || gaps != 30*p {
+		t.Fatalf("alternating prefix = (%d, %d)", n, gaps)
+	}
+}
+
 func TestPageBatchDensity(t *testing.T) {
 	const p = checkpointPageSize
 	// Eight clean pages, separated by seven eight-page gaps. The first
